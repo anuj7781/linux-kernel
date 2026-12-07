@@ -20,6 +20,52 @@ static const struct dma_buf_attach_ops nvme_dmabuf_importer_ops = {
 	.allow_peer2peer	= true,
 };
 
+static void nvme_dmabuf_free_prps(struct device *dev,
+		struct nvme_dmabuf_map *map)
+{
+	unsigned int i;
+
+	if (!map->prp_chunks)
+		return;
+	for (i = 0; i < map->nr_prp_chunks; i++) {
+		struct nvme_dmabuf_prp_chunk *chunk = &map->prp_chunks[i];
+
+		if (chunk->prps)
+			dma_free_coherent(dev, PAGE_SIZE, chunk->prps,
+					  chunk->dma);
+	}
+	kvfree(map->prp_chunks);
+	map->prp_chunks = NULL;
+}
+
+static void nvme_dmabuf_build_prps(struct device *dev,
+		struct nvme_dmabuf_map *map)
+{
+	unsigned int i, nr_chunks;
+
+	nr_chunks = DIV_ROUND_UP(map->nr_entries, NVME_DMABUF_PRPS_PER_CHUNK);
+	map->prp_chunks = kvcalloc(nr_chunks, sizeof(*map->prp_chunks),
+				   GFP_KERNEL);
+	if (!map->prp_chunks)
+		return;
+	map->nr_prp_chunks = nr_chunks;
+
+	for (i = 0; i < nr_chunks; i++) {
+		map->prp_chunks[i].prps = dma_alloc_coherent(dev, PAGE_SIZE,
+				&map->prp_chunks[i].dma,
+				GFP_KERNEL | __GFP_NOWARN);
+		if (!map->prp_chunks[i].prps) {
+			nvme_dmabuf_free_prps(dev, map);
+			return;
+		}
+	}
+
+	for (i = 0; i < map->nr_entries; i++)
+		map->prp_chunks[i / NVME_DMABUF_PRPS_PER_CHUNK].prps
+			[i % NVME_DMABUF_PRPS_PER_CHUNK] =
+				cpu_to_le64(map->dma_list[i]);
+}
+
 static struct dma_buf_io_map *nvme_dma_buf_io_map(struct dma_buf_io_ctx *ctx)
 {
 	struct nvme_dma_buf_io_ctx *nvme_ctx = ctx->dev_priv;
@@ -43,6 +89,8 @@ static struct dma_buf_io_map *nvme_dma_buf_io_map(struct dma_buf_io_ctx *ctx)
 	if (!map)
 		return ERR_PTR(-ENOMEM);
 	map->nr_entries = nr_entries;
+	map->prp_chunks = NULL;
+	map->nr_prp_chunks = 0;
 
 	sgt = dma_buf_map_attachment(attach, ctx->dir);
 	if (IS_ERR(sgt)) {
@@ -76,12 +124,15 @@ static struct dma_buf_io_map *nvme_dma_buf_io_map(struct dma_buf_io_ctx *ctx)
 		goto err;
 	}
 
+	nvme_dmabuf_build_prps(attach->dev, map);
+
 	ret = dma_buf_io_init_map(ctx, &map->base, sgt);
 	if (ret)
 		goto err;
 	map->sgt = sgt;
 	return &map->base;
 err:
+	nvme_dmabuf_free_prps(attach->dev, map);
 	if (sgt)
 		dma_buf_unmap_attachment(attach, sgt, ctx->dir);
 	kvfree(map);
@@ -96,6 +147,7 @@ static void nvme_dma_buf_io_unmap(struct dma_buf_io_ctx *ctx,
 
 	dma_resv_assert_held(ctx->dmabuf->resv);
 
+	nvme_dmabuf_free_prps(nvme_ctx->attach->dev, map);
 	dma_buf_unmap_attachment(nvme_ctx->attach, map->sgt, ctx->dir);
 	kvfree(map);
 }

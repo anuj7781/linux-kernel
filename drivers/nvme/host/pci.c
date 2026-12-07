@@ -881,6 +881,7 @@ static blk_status_t nvme_rq_setup_dmabuf_map(struct request *req,
 	u64 dma_addr, prp2_dma;
 	dma_addr_t prp_dma;
 	__le64 *prp_list;
+	unsigned int nprps;
 	unsigned i;
 
 	if (length <= 0) {
@@ -893,8 +894,16 @@ static blk_status_t nvme_rq_setup_dmabuf_map(struct request *req,
 		goto done;
 	}
 
-	if (DIV_ROUND_UP(length, NVME_CTRL_PAGE_SIZE) <=
-	    NVME_SMALL_POOL_SIZE / sizeof(__le64))
+	nprps = DIV_ROUND_UP(length, NVME_CTRL_PAGE_SIZE);
+
+	if (map->prp_chunks &&
+	    map_idx % NVME_DMABUF_PRPS_PER_PAGE + nprps <=
+	    NVME_DMABUF_PRPS_PER_PAGE) {
+		prp2_dma = nvme_dmabuf_prp_dma(map, map_idx);
+		goto done;
+	}
+
+	if (nprps <= NVME_SMALL_POOL_SIZE / sizeof(__le64))
 		iod->flags |= IOD_SMALL_DESCRIPTOR;
 
 	prp_list = dma_pool_alloc(nvme_dma_pool(nvmeq, iod), GFP_ATOMIC,

@@ -24,9 +24,22 @@ struct nvme_dma_buf_io_ctx {
 	struct list_head list;
 };
 
+/* PRP entries in a controller page, the unit a PRP list must stay within */
+#define NVME_DMABUF_PRPS_PER_PAGE	(NVME_CTRL_PAGE_SIZE / sizeof(__le64))
+/* PRP entries in a chunk, which is one allocation of PAGE_SIZE */
+#define NVME_DMABUF_PRPS_PER_CHUNK	(PAGE_SIZE / sizeof(__le64))
+
+struct nvme_dmabuf_prp_chunk {
+	__le64 *prps;
+	dma_addr_t dma;
+};
+
 struct nvme_dmabuf_map {
 	struct dma_buf_io_map base;
 	struct sg_table *sgt;
+	/* precomputed PRP list of the whole buffer, NULL if not built */
+	struct nvme_dmabuf_prp_chunk *prp_chunks;
+	unsigned int nr_prp_chunks;
 	unsigned nr_entries;
 	dma_addr_t dma_list[] __counted_by(nr_entries);
 };
@@ -42,6 +55,16 @@ static inline struct nvme_dmabuf_map *nvme_req_to_map(struct request *req)
 	struct dma_buf_io_map *map = req->bio->bi_dmabuf_map;
 
 	return to_nvme_dmabuf_map(map);
+}
+
+/* DMA address of the precomputed PRP entry for page @idx of the buffer */
+static inline dma_addr_t nvme_dmabuf_prp_dma(struct nvme_dmabuf_map *map,
+		unsigned int idx)
+{
+	struct nvme_dmabuf_prp_chunk *chunk =
+		&map->prp_chunks[idx / NVME_DMABUF_PRPS_PER_CHUNK];
+
+	return chunk->dma + (idx % NVME_DMABUF_PRPS_PER_CHUNK) * sizeof(__le64);
 }
 
 void __nvme_pci_remove_dmabuf(struct nvme_dma_buf_list *list);
